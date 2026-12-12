@@ -1,0 +1,229 @@
+\documentclass[10pt]{article}
+\usepackage[letterpaper,margin=0.6in]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{microtype}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+\usepackage{tabularx}
+\usepackage{placeins}
+
+\captionsetup{font=small,labelfont=bf,skip=4pt}
+\setlist{nosep,leftmargin=1.4em}
+\titlespacing*{\section}{0pt}{8pt}{3pt}
+\titlespacing*{\subsection}{0pt}{6pt}{2pt}
+\titlespacing*{\subsubsection}{0pt}{5pt}{2pt}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{\vspace{-2.2em}\large\textbf{ECE 284 Final Project: 4-bit VGG16 on a Reconfigurable 8$\times$8 Systolic Array,\\ Differential Video-Frame Processing, and Cyclone IV Mapping}}
+\author{\small Team Need1More: Praveen Swaminathan, Nicholas Ormsby, Lucas Tuan, Varun Santurkar, Aritra Dutta\\
+\small Repository: \url{https://github.com/donutred/ece284-group-project}}
+\date{\vspace{-2.8em}}
+
+\begin{document}
+\maketitle
+
+\section*{Summary}
+We trained a 4-bit VGG16 on CIFAR-10 to \textbf{90.75\%} test accuracy with one layer squeezed to 8$\to$8 channels, ran that layer on our 8$\times$8 weight-stationary array in RTL, and matched the expected output with \textbf{zero errors}. Mapped to the Cyclone IV GX, the base \code{corelet} closes at \textbf{129.75\,MHz} (slow corner) and draws \textbf{292.24\,mW} of core dynamic power at a 20\% toggle rate. For Part~2 the hardware reproduces all four frames ($Y_0$--$Y_3$) bit-exactly while running 45 array passes instead of 72. Our main addition is a reconfigurable WS/OS dataflow, which brings the layer from 2,104 to 801 cycles, along with on-the-fly psum accumulation, zero gating, SFU requantization, and a 2-bit activation mode. Every one of these is in RTL and checked against a golden model in simulation.
+
+\begin{table}[h]
+\centering\small
+\caption{Cyclone IV GX (\code{EP4CGX150DF31I7AD}) FPGA mapping results across all four \code{corelet} configurations. Power is Quartus vectorless estimation at each design's own slow-corner Fmax.}
+\label{tab:headline}
+\begin{tabular}{lcccc}
+\toprule
+Parameter & Base WS & Alpha 1 (WS/OS) & Alphas 1+2+Gating & Final (All Alphas) \\
+\midrule
+Fmax, slow corner (MHz) & 129.75 & 91.32 & 82.09 & 72.24 \\
+Switching activity & 20\% & 20\% & 20\% & 20\% \\
+PVT corner & ss-1.2V-100C & ss-1.2V-100C & ss-1.2V-100C & ss-1.2V-100C \\
+Core dynamic power (mW) & 292.24 & 287.55 & 315.54 & 277.29 \\
+Total logic elements & 17,205 (11\%) & 23,680 (16\%) & 28,858 (19\%) & 32,668 (22\%) \\
+Total registers & 12,098 & 14,452 & 16,570 & 17,159 \\
+Total operations & $8\times8\times2=128$ & $8\times8\times2=128$ & $8\times8\times2=128$ & $8\times8\times2=128$ \\
+Peak GOPs/s & 16.61 & 11.69 & 10.51 & 9.25 \\
+TOPs/W (dynamic) & 0.0568 & 0.0407 & 0.0333 & 0.0333 \\
+Cycles (\code{features[27]}) & 2,104 & 801 (OS) & 801 (OS) & 806 (OS) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%====================================================================
+\section{Part 1: Vanilla Design}
+
+\subsection{Step 1: Quantization-aware training}
+We started from the course VGG16 with \code{QuantConv2d} layers. Activations use a PACT-style unsigned 4-bit quantizer with a learnable clip $\alpha$ (16 levels, $\Delta_x=\alpha/15$). Weights are normalized and then quantized to signed 4-bit with values in $[-7,7]$ ($\Delta_w=\alpha_w/7$). Training used Adam at a learning rate of $10^{-3}$, dropped to $10^{-4}$ at epoch 150, with batch size 128 and the usual random crop and flip augmentation.
+
+We squeezed \code{features[27]} to 8 input and 8 output channels. For consistency, the previous conv \code{features[24]} now outputs 8 channels, and the next conv \code{features[30]} takes 8 in. The BatchNorm after conv~27 is an identity, so the block is just conv$\to$ReLU. The feature map is $4\times4$, so with padding of 1 the array sees 36 input pixels and produces 16 outputs per kernel position, which keeps simulation short. The best checkpoint (epoch 166) reaches \textbf{90.75\%} on the 10k test set. Squeezing three layers cost very little accuracy, which suggests VGG16 has a lot of slack in its deep layers for CIFAR-10.
+
+To check the integer path, we hooked the inputs of conv~27 and conv~30, converted activations and weights to integers ($x_\text{int}=x_q/\Delta_x$, $w_\text{int}=w_q/\Delta_w$), ran the conv in integers, applied ReLU and scaled back by $\Delta_x\Delta_w$. Against the next layer's hooked input, \code{psum\_recovered} has a mean error of $4.3\times10^{-7}$ and a max of $1.1\times10^{-5}$ over all $128\times8\times4\times4$ values (float32 rounding), so the integer model is exact. We exported image~0 as \code{activation.txt} (36 lines of $8\times4$\,b, unsigned), \code{weight.txt} (72 lines: 9 kij $\times$ 8 output channels, $8\times4$\,b two's complement) and \code{out.txt} (16 lines of $8\times16$\,b after ReLU).
+
+\subsection{Step 2: RTL core}
+\code{core.v} holds the memories and \code{corelet.v}, which keeps the FPGA mapping clean. The activation/weight SRAM (XMEM) is one $2048\times32$\,b bank, with activations at address 0 and weights at 1024. The psum SRAM (PMEM) is four $2048\times32$\,b banks side by side, giving a 128\,b word that holds 8 columns of 16\,b psums. \code{corelet} contains:
+\begin{itemize}
+\item \textbf{L0}: eight 64-deep row FIFOs. The read enable is a shift register, so row $r$ starts $r$ cycles late and produces the diagonal skew the array needs.
+\item \textbf{MAC array}: $8\times8$ \code{mac\_tile}s, each computing unsigned 4\,b activation $\times$ signed 4\,b weight plus a 16\,b psum. In load mode, weights come in from the west through L0. Each tile latches the first value it sees and passes the rest east, so column $c$ ends up holding $W[c][r]$. During execution, activations move east and psums move south.
+\item \textbf{OFIFO}: eight 64-deep column FIFOs, written by each column's valid bit.
+\item \textbf{SFU}: eight 16\,b accumulators that add PMEM words, followed by ReLU.
+\end{itemize}
+The controller is the testbench. It drives a 34-bit instruction word (load, execute, L0 read/write, OFIFO read, SRAM enables and addresses, accumulate). Everything compiles in Icarus Verilog; the only warnings are for the missing \code{`timescale}.
+
+\subsection{Steps 3--4: Testbench and verification}
+The testbench (\code{core\_tb\_mem.v}) follows the required stages. It writes the 36 activation words into XMEM. Then, for each of the 9 kernel positions, it writes that kij's 8 weight words, moves them into L0, and runs 15 load cycles so every PE latches its weight. Next it streams the 36 activations through L0 with execute high and drains 36 OFIFO words into PMEM at \code{kij*36+nij}. After all 9 kij, it accumulates for each of the 16 outputs: it reads the 9 matching psums from PMEM (address $j\cdot36+\text{nij}(o,j)$), adds them in the SFU, applies ReLU and compares against \code{out.txt}.
+
+We also added a monitor that checks every PMEM write against the expected per-kij psum. That way a bug shows up at the stage where it happens, not only in the final sum. \textbf{Result: PASS with 0 errors across 2,720 checks} (324 psum words $\times$ 8 columns, plus the 128 outputs). The standalone \code{core\_tb\_mem.v} run takes 2,126 cycles at a 10\,ns clock (1,827 cycles for the 9 kij iterations, 240 for accumulation, and 59 for initial testbench setup; excluding setup overhead, the unified core executes the base WS layer in 2,104 cycles). A second testbench drives random data with a fixed seed and also passes.
+
+\subsection{Step 5: FPGA mapping}
+We synthesized \code{corelet} (not \code{core}) in Quartus Prime 19.1 for the EP4CGX150DF31I7AD and ran place and route (Table~\ref{tab:headline}). At the slow corner (\code{ss-1.2V-100C}) the base design reaches \textbf{Fmax = 129.75\,MHz} and draws \textbf{292.24\,mW} core dynamic power (598.50\,mW total thermal) at a 20\% toggle rate, giving 16.61 peak GOPs/s and 0.0568 TOPs/W (dynamic). The final design's 496 I/O ports exceed the package's 462 general-purpose pins, so all non-clock ports are \code{VIRTUAL\_PIN ON}, with \code{clk} on a physical pin.
+
+Two details explain the trends in Table~\ref{tab:headline}. The Final design reports \emph{lower} core dynamic power (277.29\,mW) than Alphas 1+2+Gating (315.54\,mW) despite 3,810 more LEs because $F_{\max}$ falls from 82.09 to 72.24\,MHz ($P_{\text{dyn}} \propto C V^2 f$); energy per cycle still rises (2.25 $\to$ 3.15 $\to$ 3.84 $\to$ 3.84\,nJ/cycle). Quartus also infers 2,048 memory bits ($<$1\%) for \code{psum\_acc} and 16 9-bit multipliers (2\%) for requantization. Because \code{corelet} excludes \code{core.v} (\code{xmem\_agen.v}, XMEM, PMEM) and uses a flat 20\% toggle rate, Quartus captures each alpha's \emph{hardware cost} but not system-level gains such as SRAM traffic, host round-trips, sparsity or 2-bit throughput (Section~\ref{sec:tradeoffs}).
+
+%====================================================================
+\subsection{Step 6: Alphas}
+A top-level core with all five alphas is implemented and verified in \code{Part3\_Alphas/alpha1-5(Final)}. Each alpha is also verified individually under \code{Part3\_Alphas/alpha1}--\code{alpha5}.
+
+\subsubsection{Alpha 1: Reconfigurable weight / output stationary dataflow}
+In WS, every kij's psums leave the array, go to PMEM and come back for accumulation. For a small layer this traffic dominates. We added a mode bit (\code{inst[34]}) to make the same array output-stationary (OS). In OS mode, PE$(r,c)$ owns output pixel $r$ and channel $c$, weights enter from the north through a new IFIFO, activations still enter from the west through L0, and the sum builds up in \code{c\_q} over $8\text{ ic}\times9\text{ kij}=72$ steps. As the FIFOs are only 64 deep, L0 and IFIFO preload 54 entries and refill 18 mid-pass. After execution, \code{inst[0]} doubles as a drain enable that shifts the 8 finished rows out through the OFIFO in 8 cycles, so the 16 outputs take two passes. The SFU and WS bits are unchanged.
+
+\textbf{Result.} OS mode finishes the layer in 801 cycles versus 2,104 for WS (2.6$\times$ fewer), and PMEM writes drop from 324 to 16. The extra muxing costs 37.6\% more LEs and 29.6\% of Fmax (91.32\,MHz), yet at each design's own Fmax OS is still 1.85$\times$ faster (8.8 vs 16.2\,$\mu$s). Dynamic power rises from 2.25 to 3.15\,mW/MHz. OS suits shallow, few-channel layers like \code{features[27]}. Early layers with big maps and many channels favor WS's weight reuse, so the choice depends on the layer.
+
+\subsubsection{Alpha 2: On-the-fly psum accumulation with windowed reads}
+In the base flow, 324 psums go into PMEM and the testbench then reads back 144 of them, even though each kij only contributes to 16 outputs. Alpha~2 fixes this in two ways. First, \code{xmem\_agen} (\code{inst[44]}) reads only the 16 input pixels each kij actually needs, at address $\text{base}+(o_y+k_i)\cdot6+(o_x+k_j)$, in output order (Fig.~\ref{fig:map}). Second, \code{psum\_acc}, a $16\times128$\,b buffer, adds each OFIFO pop into the matching output entry as it arrives. For kij~0 it writes instead of adding, so the buffer never needs a separate clear. When all 9 kij are done, the 16 finished words are written to PMEM once.
+
+\textbf{Result.} WS cycles drop from 2,104 to 1,265 ($-$39.9\%). PMEM accesses drop from 468 to 32 ($-$93\%), MAC operations from 20,736 to 9,216, XMEM reads from 396 to 216 ($-$45\%), and OFIFO writes from 324 to 144. The cost is a 2\,kb buffer and a small address generator. Skipping the 20 of 36 input pixels per kij that are padding or unused gives the savings.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.535\linewidth]{figures/alpha2_datapath.png}
+\caption{Alpha 2 datapath: \code{xmem\_agen} reads the 16 window pixels of each kij and \code{psum\_acc} accumulates the OFIFO rows.}
+\label{fig:map}
+\end{figure}
+
+\subsubsection{Alpha 3: SFU requantization} The SFU can now output the next layer's 4-bit code directly (Fig.~\ref{fig:a3}): $q=\min\big((\text{ReLU}(acc)\cdot M+2^{S-1})\gg S,\ q_\text{max}\big)$. Here $M$ (8\,b) and $S$ (5\,b) sit in a config register and are chosen so that $M/2^S\approx\Delta_x\Delta_w/\Delta_{x,\text{next}}$. The config is loaded from XMEM with \code{inst[42]}. A third field selects 2-bit codes. We did not implement the 2$\times$2 maxpool from our initial plan.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.55\linewidth]{figures/alpha3_sfu_requant.png}
+\caption{Alpha 3 SFU lane (one of eight): the ReLU output is multiplied by $M$, rounded, shifted by $S$ and clamped.}
+\label{fig:a3}
+\end{figure}
+
+\textbf{Result.} From the trained scales the ratio is 0.33339, giving $M=171$, $S=9$. The hardware codes match the PyTorch model's next-layer codes on all 128 values, and a sweep of 11 $(M,S)$ configs (including edge cases like $S=31$ and tie rounding) passes with 0 errors on the layer files and on a random layer (calibrated to $M=168$, $S=12$). This eliminates host round-trips between layers at the cost of the SFU multiplier/shifter logic (part of the 16 inferred DSP blocks).
+
+\subsubsection{Alpha 4: Zero gating} With \code{inst[41]} set (Fig.~\ref{fig:a4}), a PE that receives a zero activation does not load it into its operand register and skips its MAC. Zero weights are gated too, while the activation still passes east.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.42\linewidth]{figures/alpha4_zero_gating.png}
+\caption{Alpha 4 PE of the final (WS/OS) core: a zero activation or a zero weight skips the MAC.}
+\label{fig:a4}
+\end{figure}
+
+\textbf{Result.} On \code{features[27]}, post-ReLU sparsity gives 84.4\% of WS MACs (74\% in OS/Alpha~2 in the final core) a zero activation, and 87.0\% are skipped counting zero weights. Operand-register loads drop by 63.9\%, multiplier-input toggles by 38.9\%, and final-core OS \code{c\_q} writes from 9,216 to 1,942 ($-$79\%). Quartus's flat 20\% toggle rate cannot see this and reports higher power from the gating logic, so a VCD-annotated power run is needed to measure the real drop.
+
+\subsubsection{Alpha 5: 2-bit / 4-bit activation mode} With \code{inst[43]} set, each PE holds two weights and splits its $4\times4$ multiply into two $2\times4$ multiplies, $a_\text{lo}\cdot b+a_\text{hi}\cdot b_2$, doubling the input channels processed per pass.
+
+\textbf{Result.} On a 16-channel 2-bit layer built from the real activations, one pass takes 2,320 cycles versus 4,111 for two 4-bit tiles ($-$43.6\%), and 1,486 with Alpha~2 in the final core. A random 2-bit layer gives the same result. Without a trained 2-bit model, this verifies the speedup but not 2-bit accuracy.
+
+\subsubsection{Alpha verification}
+The alphas were verified with self-checking testbenches. Each testbench drives the exported layer and randomly generated inputs, and a golden model computes expected psums, outputs and requantized codes, which are checked against the PyTorch layer outputs (\code{out.txt}). Every PMEM write, SFU output and alpha-internal signal is compared with the golden model. All testbenches pass with 0 errors, including 73,139 (layer) and 69,797 (random) checks on the final core.
+
+\subsubsection{Alpha trade-off analysis}
+\label{sec:tradeoffs}
+Table~\ref{tab:tradeoff} compares each alpha's Quartus hardware cost with its system-level and simulation gains.
+
+\begin{table}[h]
+\centering\small
+\caption{Hardware cost (\code{corelet} FPGA mapping) vs.\ measured system-level and simulation gains across all alphas.}
+\label{tab:tradeoff}
+\begin{tabularx}{\linewidth}{@{}lXXX@{}}
+\toprule
+Alpha & Hardware Cost (\code{corelet}) & Measured System / Sim Gain & Best Use Case / Caveat \\
+\midrule
+WS/OS & +37.6\% LEs, $-$29.6\% Fmax (91.32\,MHz), 3.15\,mW/MHz & $-$62\% cycles (801 vs.\ 2,104), 1.85$\times$ faster wall-clock (8.8 vs.\ 16.2\,$\mu$s), PMEM writes 324$\to$16 & Shallow/small-map layers; wide early layers still favor WS \\
+OTF PSUM & 2\,kb \code{psum\_acc} buffer + \code{xmem\_agen} (in \code{core.v}) & $-$39.9\% WS cycles (1,265), $-$93\% PMEM accesses (468$\to$32), $-$45\% XMEM reads (396$\to$216) & High-padding WS layers; savings invisible to \code{corelet}-only Quartus \\
+SFU Requant & Multiplier/shifter + $(M,S)$ config reg (16 inferred DSPs) & Exact 4-bit next-layer codes (128/128), no host round-trips & Multi-layer inference; adds area with no single-layer speedup \\
+Zero Gating & Extra gating/bypass logic in \code{mac\_tile}; raises vectorless power & $-$63.9\% operand-reg loads, 87.0\% of WS MACs skipped, OS \code{c\_q} writes 9,216$\to$1,942 (74--84\% zeros) & Post-ReLU sparse layers; requires VCD power run to observe savings \\
+2b/4b Mode & Extra weight reg + split $2\times4$ multiplier muxing per PE & $2\times$ input channels/pass, $-$43.6\% cycles on 16-ch 2b layer (4,111$\to$2,320) & Bandwidth-bound layers if 2-bit accuracy is acceptable \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Frequency vs.\ architectural gain.} Stacking all five features into one unpipelined \code{mac\_tile} cuts $F_{\max}$ by 44\% (129.75 to 72.24\,MHz) and grows area to 32,668 LEs (22\%). At 72.24\,MHz, the final core's WS + Alpha~2 (17.6\,$\mu$s) is slightly slower than base WS at 129.75\,MHz (16.2\,$\mu$s), but OS still finishes in 11.2\,$\mu$s (1.45$\times$ faster): on small feature maps, dataflow and memory traffic matter more than clock speed, and pipelining the critical-path \code{mac\_tile} mode muxes is the best next step.
+
+\textbf{Selective activation.} The unified core is best used per layer: OS + zero gating on deep, sparse layers like \code{features[27]}, WS + Alpha~2 on early high-reuse layers, and SFU requantization at layer boundaries. Fig.~\ref{fig:rtl} shows the final \code{corelet}.
+
+\begin{figure}[!htb]
+\centering
+\includegraphics[width=0.78\linewidth]{figures/final_rtl_view_cropped.png}
+\caption{Quartus RTL view of the final \code{corelet}. It adds the IFIFO, \code{psum\_acc}, the requant config path and the alpha control bits.}
+\label{fig:rtl}
+\end{figure}
+
+%====================================================================
+\FloatBarrier
+\section{Part 2: Differential Input Processing for Video Frames}
+
+\textbf{Setup.} The four frames are 8 channels of $16\times16$ unsigned 8-bit pixels. With padding the array sees $18\times18=324$ pixels and produces $16\times16=256$ outputs per channel. We used the squeezed layer's trained 4-bit weights.
+
+\textbf{What we changed in the RTL} (in \code{Part2\_Diff\_Processing/verilog}):
+\begin{itemize}
+\item \textbf{PE mode.} A new bit \code{act\_signed} (\code{inst[34]}) runs down to every MAC. The activation is extended to 5 bits as \code{\{act\_signed \& a[3], a\}}. When the bit is 0 the activation is read as 0..15 (the $X_0$ nibbles); when it is 1 it is read as $-8..7$ (the $\Delta X$ values). The multiplier is the same in both cases.
+\item \textbf{SFU.} The accumulator is now 20 bits. A \code{shift4} control shifts the high-nibble psum left by 4 before adding it, \code{ysel} adds the stored $Y_0$ word in place of a psum, \code{clr} clears the accumulators without resetting the core (a reset would wipe the weights), and \code{raw} bypasses ReLU, since Part~2 wants raw conv outputs.
+\item \textbf{Memory.} We added a YMEM built from five 32\,b banks (160\,b = 8 channels $\times$ 20\,b), adding 25\% SRAM bit-width overhead relative to the 4-bank 128\,b PMEM. Region 0 holds $Y_0$, and regions 1--3 hold $W\Delta X_i$ and then $Y_i$. XMEM stores the five activation sets ($X_0^{hi}$, $X_0^{lo}$, $\Delta X_{1..3}$) at 324-word offsets, so the instruction word grew from 34 to 52 bits.
+\item \textbf{Control.} For each kij we load $W$ once and run five passes back to back: $X_0^{hi}$, $X_0^{lo}$, $\Delta X_1$, $\Delta X_2$, $\Delta X_3$. A monitor confirms the PE weight registers never change during the five passes.
+\end{itemize}
+
+\textbf{Width check.} The worst single-kij psum is $8\cdot255\cdot8=16{,}320$, so 16\,b PE/PMEM psums are enough. The full sum over 9 kij can reach $|Y_0|\le72\cdot255\cdot8=146{,}880$ and $|Y_i|\le151{,}488$, which need 19 signed bits, so we used 20. On the provided data the largest $|Y|$ is only 5,590, but we sized for the worst case.
+
+\textbf{Where $\Delta X$ is computed.} The testbench computes it, standing in for the host. \code{gen\_differential.py} computes $\Delta X_i=X_i-X_0$, clamps it to $[-8,7]$ and writes \code{dx1..3.txt}. The RTL never sees $X_i$. This costs no hardware, but the host has to keep $X_0$ and do one subtract and clamp per pixel (2,048 per frame). In exchange, it sends 4-bit deltas instead of two 4-bit nibble sets, so each new frame needs half the activation transfer: 324 words instead of 648.
+
+\textbf{Verification.} The script writes the stimulus (\code{x0\_high/low.txt}, \code{dx1..3.txt}) and the expected outputs (\code{y0..y3.txt}, the exact $W\!\cdot\!X_i$ in 20 bits). We cross-checked it with a separate NumPy model. The RTL simulation \textbf{passes with 0 errors over 229,280 checks}: all 2,048 values of $Y_0$, $Y_1$, $Y_2$ and $Y_3$ match exactly, and all 14,580 PMEM writes match the expected per-pass psums.
+
+\begin{table}[h]
+\centering\small
+\caption{Part 2 results on the provided frames. Cycle counts are from simulation; the conventional total is extrapolated from the measured per-pass array and SFU-fold costs.}
+\label{tab:p2}
+\begin{tabular}{lcc}
+\toprule
+ & Conventional (2 nibble passes / frame) & Differential \\
+\midrule
+Array passes (all 9 kij) & 72 & \textbf{45} ($-$37.5\%) \\
+Array-pass cycles & 88,200 & 55,125 \\
+Total cycles (incl.\ SFU folds, $Y_i$ reconstruction) & $\approx$289,900 (estimated) & \textbf{189,872} (measured, $-$34.5\%) \\
+Activation words sent to XMEM & 2,592 & 1,620 \\
+\bottomrule
+\end{tabular}
+\vspace{4pt}
+
+\begin{tabular}{lccc}
+\toprule
+Frame & $\Delta X$ saturated at 4\,b & Max $|Y_i - W X_i|$ & MSE / SQNR \\
+\midrule
+$Y_1$ & 0 / 2048 (0\%) & 0 & 0 / exact \\
+$Y_2$ & 0 / 2048 (0\%) & 0 & 0 / exact \\
+$Y_3$ & 0 / 2048 (0\%) & 0 & 0 / exact \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Analysis.} The differential method cuts array passes from 8 to 5 per kij ($-$37.5\%). Each array pass takes 1,225 cycles ($55{,}125 / 45$) and each serial SFU fold into YMEM $\sim$2,802 cycles (11 cycles $\times$ 256 words). For 72 conventional passes, $72 \times (1{,}225 + 2{,}802) \approx 289{,}900$ cycles, so the measured 189,872 are a 34.5\% saving, below 37.5\% due to the final $Y_0 + W\Delta X_i$ reconstruction folds. Overlapping SFU folds with the next pass (as Alpha~2 does in Part~1) would approach the full 37.5\%.
+
+On accuracy, the provided frames have every $\Delta X$ inside $[-7,7]$. None saturate, so $Y_i$ is exactly the full 8-bit result. The margin is thin, though: about 28 deltas per frame sit at exactly $+7$, one step from clipping. To see what happens when clamping does occur, we ran the script on synthetic frames with larger motion. About 15\% of deltas saturated, and we got a max error of 252--260, an MSE around 3,000--3,400 and an SQNR of about 30\,dB. So this scheme suits slowly changing video. A real system should check the delta range and fall back to two nibble passes whenever a frame changes too much, or refresh the reference frame.
+
+%====================================================================
+\section{Takeaways}
+\begin{itemize}
+\item The base design works: 90.75\% accuracy at 4 bits, exact integer reconstruction, 0 RTL errors, and 129.75\,MHz / 292.24\,mW on the Cyclone IV.
+\item For this layer, the dataflow choice matters more than the clock. OS mode is 1.85$\times$ faster in wall-clock time even after losing 30\% of Fmax, and Alpha~2 removes 93\% of psum memory traffic.
+\item Differential processing saves 37.5\% of array passes with no loss on video-like frames, if the deltas stay within 4 bits.
+\item What we would do next: pipeline the MAC mode muxes to recover Fmax, run VCD-annotated power to measure zero gating properly, and let the controller choose WS or OS per layer.
+\end{itemize}
+
+\end{document}
